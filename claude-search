@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# claude-search: full-text search across every Claude Code chat, then resume the
+# chosen one in its own working directory.
+#
+#   claude-search [QUERY]
+#
+# Type words to search (all words must appear, smart case). Enter resumes the
+# chat; ctrl-o opens a shell in its directory instead. If the chat is already
+# running in another Rex pane, Enter jumps to that pane rather than resuming it
+# a second time.
+#
+# Each chat's user/assistant text is cached in ~/.cache/claude-search and
+# refreshed when its transcript changes, so searches skip tool output and
+# hook noise.
+#
+#   claude-search --install-rex [KEY]   add the Rex shortcut (default shift+cmd+f)
+#   claude-search --uninstall-rex       remove it
+#   claude-search --reindex             rebuild the cache
+#
+# Needs bash, jq, rg (ripgrep) and fzf; works on Linux and macOS
+# (brew install jq ripgrep fzf).
+set -uo pipefail
+umask 077
+
+# Rex starts command panes with a bare system PATH, so add the usual tool dirs.
+for d in "${REX_BIN_DIR:-}" /usr/local/bin /opt/homebrew/bin "$HOME/.local/bin"; do
+  [ -n "$d" ] && [ -d "$d" ] || continue
+  case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+done
+export PATH
+
+PROJECTS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude-search"
+LIVE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+TAB=$'\t'
+
+# Absolute path to this script, without GNU readlink -f.
+self_path() {
+  local p=$1 d
+  while [ -L "$p" ]; do
+    d=$(cd "$(dirname "$p")" && pwd -P)
+    p=$(readlink "$p")
+    case $p in /*) ;; *) p="$d/$p" ;; esac
+  done
+  echo "$(cd "$(dirname "$p")" && pwd -P)/$(basename "$p")"
+}
+SELF=$(self_path "${BASH_SOURCE[0]}")
+
+# GNU and BSD (macOS) differ on these.
+if stat -c %Y / >/dev/null 2>&1; then
+  mtime() { stat -c %Y "$1"; }
+  fmt_time() { date -d "@$1" '+%m-%d %H:%M'; }
+else
+  mtime() { stat -f %m "$1"; }
+  fmt_time() { date -r "$1" '+%m-%d %H:%M'; }
+fi
+
+# --- index -------------------------------------------------------------------
+
+# Rebuild the cached text and metadata for transcripts that changed.
+refresh() {
+  mkdir -p "$CACHE" && chmod 700 "$CACHE"
+  local f sid txt n=0
+  for f in "$PROJECTS"/*/*.jsonl; do
+    [ -f "$f" ] || continue
+    sid=$(basename "$f" .jsonl)
+    txt="$CACHE/$sid.txt"
+    [ "$txt" -nt "$f" ] && continue
+    n=$((n + 1))
+    [ $n -eq 1 ] && printf 'Indexing chats…' >&2
+    build "$f" "$sid"
+  done
+  [ $n -gt 0 ] && printf '\r\033[K' >&2
+  # Drop cache entries whose transcript is gone.
+  for txt in "$CACHE"/*.txt; do
+    [ -f "$txt" ] || continue
+    sid=$(basename "$txt" .txt)
+    compgen -G "$PROJECTS/*/$sid.jsonl" >/dev/null || rm -f "$txt" "$CACHE/$sid.meta"
+  done
+}
+
+build() {
+  local f=$1 sid=$2 meta
+  # Meta (one TSV line): cwd, title. Title preference: /rename > AI title > first prompt.
+  meta=$(jq -nr '
+    def text: if type == "string" then . else (map(select(.type == "text") | .text) | join(" ")) end;
+    reduce (inputs | select(.type == "user" or .type == "custom-title" or .type == "ai-title")) as $r
+      ({};
+       if $r.type == "custom-title" then .ct = $r.customTitle
+       elif $r.type == "ai-title" then .at = $r.aiTitle
+       else
+         (.cwd //= $r.cwd)
+         | if .first == null and ($r.isMeta | not) then
+             ($r.message.content | text | gsub("\\s+"; " ") | ltrimstr(" ")) as $t
+             | if ($t | length) > 0 and ($t | startswith("<") | not) then .first = $t[:120] else . end
+           else . end
+       end)
+    | select(.cwd != null)
+    | [.cwd, ((.ct // .at // .first // "(untitled)") | gsub("[\t\n]"; " "))] | @tsv
+  ' < "$f" 2>/dev/null)
+  if [ -z "$meta" ]; then
+    : > "$CACHE/$sid.txt"; : > "$CACHE/$sid.meta"; return
+  fi
+  printf '%s\n' "$meta" > "$CACHE/$sid.meta"
+  {
+    # First line makes the title and directory searchable too.
+    printf '%s\n' "$meta"
+    jq -r '
+      def text: if type == "string" then . else (map(select(.type == "text") | .text) | join("\n")) end;
+      select((.type == "user" and (.isMeta | not)) or .type == "assistant")
+      | (.message.content | text) as $t
+      | select(($t | length) > 0)
+      | (if .type == "user" then "\n━━ you ━━" else "\n── claude ──" end), $t
+    ' < "$f" 2>/dev/null
+  } > "$CACHE/$sid.txt"
+}
+
+# --- listing -----------------------------------------------------------------
+
+# Print fzf rows (sid, cwd, display) for chats matching every word of $1, newest first.
+list() {
+  local q=${1:-} files w
+  files=$(for f in "$CACHE"/*.txt; do [ -s "$f" ] && echo "${f##*/}"; done)
+  for w in $q; do
+    [ -n "$files" ] || break
+    files=$(cd "$CACHE" && printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 rg -l -S -F -e "$w" -- 2>/dev/null)
+  done
+  [ -n "$files" ] || return 0
+  printf '%s\n' "$files" | sed 's/\.txt$//' | while read -r sid; do
+    local jl
+    jl=$(compgen -G "$PROJECTS/*/$sid.jsonl" | head -1) || continue
+    IFS=$TAB read -r cwd title < "$CACHE/$sid.meta" || continue
+    printf '%s\t%s\t%s\t%s\n' "$(mtime "$jl")" "$sid" "$cwd" "$title"
+  done | sort -rn | while IFS=$TAB read -r mtime sid cwd title; do
+    local proj=${cwd/#$HOME/\~}
+    proj=${proj#/workplace/$USER/}
+    [ ${#proj} -gt 28 ] && proj="…${proj: -27}"
+    printf '%s\t%s\t\033[2m%s\033[0m  \033[36m%-28s\033[0m  %s\n' \
+      "$sid" "$cwd" "$(fmt_time "$mtime")" "$proj" "$title"
+  done
+}
+
+preview() {
+  local sid=$1 q=${2:-} txt="$CACHE/$1.txt" cwd title w args=()
+  IFS=$TAB read -r cwd title < "$CACHE/$sid.meta"
+  printf '\033[1m%s\033[0m\n\033[36m%s\033[0m\n\033[2m%s\033[0m\n' "$title" "$cwd" "$sid"
+  if [ -n "$(live_pane "$sid")" ]; then
+    printf '\033[33m● open in another Rex pane — Enter jumps there\033[0m\n'
+  fi
+  echo
+  if [ -n "${q// /}" ]; then
+    for w in $q; do args+=(-e "$w"); done
+    tail -n +2 "$txt" | rg -S -F -n --color=always -C 2 "${args[@]}" | head -400
+  else
+    tail -n +2 "$txt" | head -300
+  fi
+}
+
+# --- Rex integration ---------------------------------------------------------
+
+# Print "SESSION WINDOW BLOCK" if the chat is running in another Rex pane.
+# Claude Code records each running chat in sessions/PID.json; the pane is the one
+# whose child process is that PID or one of its ancestors.
+live_pane() {
+  local sid=$1 f pid chain s b w child
+  command -v rex >/dev/null && [ -d "$LIVE" ] || return 0
+  for f in $(grep -lF "\"$sid\"" "$LIVE"/*.json 2>/dev/null); do
+    pid=$(jq -r --arg s "$sid" 'select(.sessionId == $s) | .pid' "$f" 2>/dev/null)
+    [ -n "$pid" ] || continue
+    ps -p "$pid" -o command= 2>/dev/null | grep -q claude || continue   # stale file
+    chain=" "
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+      chain="$chain$pid "
+      pid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
+    done
+    for s in $(rex ls --json 2>/dev/null | jq -r '.sessions[].session_id'); do
+      while read -r b w; do
+        [ -n "$b" ] && [ "$b" != "${REX_BLOCK:-}" ] || continue
+        child=$(rex block call -s "$s" -b "$b" process 2>/dev/null </dev/null | jq -r '.child.pid // empty')
+        [ -n "$child" ] || continue
+        case "$chain" in *" $child "*) echo "$s $w $b"; return 0 ;; esac
+      done < <(rex block ls -s "$s" --json 2>/dev/null |
+        jq -r '.blocks[] | select(.placement == "placed") | "\(.block_id) \(.window_id)"')
+    done
+  done
+}
+
+# Label this pane (not the tab: the picker usually opens as a split in your current tab).
+label_pane() {
+  [ -n "${REX_BLOCK:-}" ] || return 0
+  rex block rename -s "$REX_BLOCK" "$REX_BLOCK" "${1:0:60}" >/dev/null 2>&1
+}
+
+# --- Rex config install --------------------------------------------------------
+
+REX_BEGIN='-- >>> claude-search (managed by `claude-search --install-rex`; edits here are replaced) >>>'
+REX_END='-- <<< claude-search <<<'
+
+rex_config() { echo "${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"; }
+
+# The config without our managed block.
+strip_rex_block() {
+  awk -v b="$REX_BEGIN" -v e="$REX_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$1"
+}
+
+# $1: this script's path, escaped for a Lua string. $2: the key.
+rex_snippet() {
+  cat <<EOF
+$REX_BEGIN
+-- Opens claude-search in a split to the right of the focused pane (a new tab if none).
+local function open_claude_search(ctx)
+  local pane = rex.layout.block{
+    flavor = "com.superlogical.terminal.shell",
+    label = "Claude search",
+    options = { command = { "$1" } },
+  }
+  local sid = ctx and ctx.session_id
+  if ctx and ctx.block_id then
+    local s, err = rex.session.new_split{
+      session_id = sid, anchor_id = ctx.block_id,
+      direction = "horizontal", side = "after", ratio = 0.5, focus = true,
+      layout = pane,
+    }
+    if err == nil then return { block_id = s.block_ids[1] } end
+    rex.log("warn", "claude_search: split failed, opening a tab: " .. err)
+  end
+  local w, err = rex.session.new_window{ session_id = sid, window_label = "Claude search", layout = pane }
+  if err ~= nil then return nil, err end
+  return { window_id = w.window_id, block_id = w.block_ids[1] }
+end
+
+rex.action{
+  name = "claude_search",
+  title = "Search Claude Chats",
+  description = "Full-text search across all Claude Code chats and resume one in its directory.",
+  category = "Claude",
+  keywords = "claude code chat session conversation resume search find history",
+  run = function(ctx)
+    local w, err = open_claude_search(ctx)
+    if err ~= nil then error(err, 0) end
+    return w
+  end,
+}
+
+-- Bound to a function rather than the action name: the app forwards a function-bound key to the
+-- server (client.key.forward), which also works when the app is on a remote Rex server.
+rex.bind("$2", function(ctx)
+  local _, err = open_claude_search(ctx)
+  if err ~= nil then rex.log("warn", "claude_search: " .. err) end
+  return true
+end)
+$REX_END
+EOF
+}
+
+# Rewrite the config in place (keeping its permissions) and reload Rex.
+write_rex_config() {
+  local cfg=$1 tmp="$1.claude-search.$$"
+  cat > "$tmp" && cat "$tmp" > "$cfg" && rm -f "$tmp"
+  command -v rex >/dev/null || return 0
+  if rex config check >/dev/null 2>&1; then
+    rex config reload >/dev/null 2>&1 && echo "Reloaded the Rex config."
+  else
+    echo "claude-search: rex config check reports a problem; run it to see why." >&2
+  fi
+}
+
+install_rex() {
+  local key=${1:-shift+cmd+f} cfg path
+  case $key in *[!A-Za-z0-9+_.,=\>\[\]-]*|'') echo "claude-search: bad key: $key" >&2; return 1 ;; esac
+  cfg=$(rex_config)
+  mkdir -p "$(dirname "$cfg")" && touch "$cfg"
+  if strip_rex_block "$cfg" | grep -q 'name = "claude_search"'; then
+    echo "claude-search: $cfg already defines claude_search outside the managed block; remove that first." >&2
+    return 1
+  fi
+  cp -p "$cfg" "$cfg.bak-claude-search"
+  path=${SELF//\\/\\\\}; path=${path//\"/\\\"}
+  { strip_rex_block "$cfg"; rex_snippet "$path" "$key"; } | write_rex_config "$cfg"
+  echo "Installed: $key opens Claude chat search. Config: $cfg (backup: $cfg.bak-claude-search)"
+}
+
+uninstall_rex() {
+  local cfg
+  cfg=$(rex_config)
+  grep -qF -- "$REX_BEGIN" "$cfg" 2>/dev/null || { echo "Not installed in $cfg."; return 0; }
+  cp -p "$cfg" "$cfg.bak-claude-search"
+  strip_rex_block "$cfg" | write_rex_config "$cfg"
+  echo "Removed from $cfg (backup: $cfg.bak-claude-search)"
+}
+
+# --- main --------------------------------------------------------------------
+
+case "${1:-}" in
+  --list) list "${2:-}"; exit ;;
+  --preview) preview "$2" "${3:-}"; exit ;;
+  --reindex) rm -rf "$CACHE"; refresh; exit ;;
+  --install-rex) install_rex "${2:-}"; exit ;;
+  --uninstall-rex) uninstall_rex; exit ;;
+  -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; exit ;;
+esac
+
+for dep in jq rg fzf; do
+  command -v "$dep" >/dev/null && continue
+  echo "claude-search: $dep not found" >&2
+  read -rp 'Press Enter to close.' _
+  exit 1
+done
+
+refresh
+label_pane "Claude search"
+
+out=$(fzf --ansi --disabled --query "${*:-}" \
+  --delimiter "$TAB" --with-nth 3 --no-sort \
+  --layout reverse --prompt 'search chats> ' \
+  --header 'enter: resume chat · ctrl-o: shell in its dir · esc: cancel' \
+  --bind "start:reload:$(printf '%q' "$SELF") --list {q}" \
+  --bind "change:reload:sleep 0.15; $(printf '%q' "$SELF") --list {q}" \
+  --preview "$(printf '%q' "$SELF") --preview {1} {q}" \
+  --preview-window 'right,55%,wrap,<100(down,50%,wrap)' \
+  --expect ctrl-o) || exit 0
+
+key=$(sed -n 1p <<<"$out")
+row=$(sed -n 2p <<<"$out")
+[ -n "$row" ] || exit 0
+IFS=$TAB read -r sid cwd _ <<<"$row"
+IFS=$TAB read -r _ title < "$CACHE/$sid.meta"
+
+if [ ! -d "$cwd" ]; then
+  echo "claude-search: directory no longer exists: $cwd" >&2
+  read -rp 'Press Enter to close.' _
+  exit 1
+fi
+cd "$cwd" || exit 1
+
+if [ "$key" = ctrl-o ]; then
+  label_pane "$(basename "$cwd")"
+  exec "${SHELL:-/bin/zsh}" -l
+fi
+
+if live=$(live_pane "$sid") && [ -n "$live" ]; then
+  read -r s w b <<<"$live"
+  rex focus -s "$s" "$b" >/dev/null 2>&1; focused=$?
+  # Focus alone switches tabs within this session; showing another session needs
+  # session.select, which Rex allows only with Remote Control on.
+  if rex do session.select session_id="$s" window_id="$w" >/dev/null 2>&1; then exit 0; fi
+  if [ $focused -eq 0 ] && rex block ls -s "$s" --json 2>/dev/null |
+    jq -e --arg b "${REX_BLOCK:-}" 'any(.blocks[]; .block_id == $b)' >/dev/null; then exit 0; fi
+  name=$(rex ls --json 2>/dev/null | jq -r --arg s "$s" '.sessions[] | select(.session_id == $s) | .label')
+  echo "This chat is already open in the Rex session \"$name\"; switch to it there."
+  echo "To jump there automatically, turn on Remote Control in Rex Settings > General."
+  read -rp 'Press Enter to close.' _
+  exit 1
+fi
+
+label_pane "$title"
+claude --dangerously-skip-permissions --resume "$sid"
+exec "${SHELL:-/bin/zsh}" -l
