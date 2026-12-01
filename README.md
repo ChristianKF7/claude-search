@@ -1,8 +1,10 @@
-# claude-search
+# Claude-search in Rex
 
 Find any Claude Code chat on your machine from Rex, whichever directory you
 started it in, and pick it back up. See [SPEC.md](SPEC.md) for how it should
 behave.
+
+This is desirable if you want to search across all claude chats without needing to remember which directory your target chat was in.
 
 ## Install
 
